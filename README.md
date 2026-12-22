@@ -72,6 +72,22 @@ environment. It was not run as a scheduled task, which is the case where you are
 For a scheduled run, use a Python that has `arcgis` installed but not `arcpy`.
 The tool catches the failure and prints this advice instead of a traceback.
 
+If the task must use the ArcGIS Pro Python, block ArcPy before `arcgis` loads. agol_relink does not do this
+itself. Save this wrapper next to `agol_relink.py` as `run_agol_relink.py`, and point the task at the wrapper
+with the same arguments:
+
+```python
+import os, runpy, sys
+
+sys.modules["arcpy"] = None  # `import arcpy` now raises ImportError, so arcgis uses another engine
+here = os.path.dirname(os.path.abspath(__file__))
+runpy.run_path(os.path.join(here, "agol_relink.py"), run_name="__main__")
+```
+
+This was tested on arcgis 2.4.4 with a stand-in `arcpy` that raises the licence error: without the wrapper
+the run stopped at the import, and with it the run reached sign-in. It was not run as a scheduled task.
+Set `AGOL_USER` and `AGOL_PASS` for the task, because nobody can answer a prompt.
+
 ## Use
 
 ```bash
