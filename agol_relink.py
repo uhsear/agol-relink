@@ -188,6 +188,79 @@ def rewrite(url: str, n: int, new: str) -> str:
 
 
 # --------------------------------------------------------------------------
+# Layer ids
+# --------------------------------------------------------------------------
+_LAYER_URL = re.compile(r"^(.*?/(?:Map|Feature)Server)/(\d+)(?=[/?#]|$)", re.I)
+
+
+def fetch_service(root: str) -> Any:
+    """The public JSON of a service, read with no sign-in.
+
+    The organization's token stays out of this request on purpose: the old or
+    the new service can sit on a host that has no business seeing it.
+    """
+    with urllib.request.urlopen(root + "?f=json", timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _plain_name(name: str) -> str:
+    """A layer name without its database qualifier, case, spaces or punctuation."""
+    return re.sub(r"\W|_", "", name.rpartition(".")[2]).lower()
+
+
+class LayerCheck:
+    """Is layer N of the new service the layer that N was on the old one?
+
+    The remainder of a URL is kept, so /3 stays /3. A service that was published
+    with its layers in another order then draws the wrong data, with no error.
+    """
+
+    def __init__(self) -> None:
+        self.services: dict = {}      # service root -> {layer id: name}, or None
+        self.unread: set = set()      # roots that could not be compared
+
+    def names(self, root: str) -> dict | None:
+        if root not in self.services:
+            try:
+                doc = fetch_service(root)
+                self.services[root] = dict(
+                    (int(e["id"]), str(e["name"]))
+                    for e in (doc.get("layers") or []) + (doc.get("tables") or []))
+                if not self.services[root]:      # an error body, or no layer at all
+                    self.services[root] = None
+            except Exception as e:
+                log.debug("layer list of %s: %s", root, e)
+                self.services[root] = None
+        if self.services[root] is None:
+            self.unread.add(root)
+        return self.services[root]
+
+    def problems(self, hits: list[Hit]) -> list[str]:
+        """One sentence per rewritten layer id that is not the same layer."""
+        out: list[str] = []
+        for h in hits:
+            before, after = _LAYER_URL.match(h.before), _LAYER_URL.match(h.after)
+            if not before or not after:
+                continue
+            n = int(after.group(2))
+            new = self.names(after.group(1))
+            old = self.names(before.group(1))
+            if new is None:
+                continue
+            was = (old or {}).get(int(before.group(2)))
+            if n not in new:
+                text = "layer %d is not on the new service" % n
+            elif was is not None and _plain_name(was) != _plain_name(new[n]):
+                text = "layer %d is '%s' on the old service and '%s' on the new one" % (
+                    n, was, new[n])
+            else:
+                continue
+            if text not in out:
+                out.append(text)
+        return out
+
+
+# --------------------------------------------------------------------------
 # Recursive data walk
 # --------------------------------------------------------------------------
 @dataclass
@@ -1082,6 +1155,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "Experience Builder drafts live in resources, and "
                         "patching only /data lets the old URL return on the "
                         "next republish.")
+    p.add_argument("--allow-layer-change", action="store_true",
+                   help="write an item even when a layer id it uses is missing "
+                        "or has another name on the new service")
     p.add_argument("--case-sensitive", action="store_true", default=not IGNORE_CASE)
     p.add_argument("--strict-scheme", action="store_true", default=not ANY_SCHEME,
                    help="do not treat http:// and https:// as equivalent")
@@ -1147,6 +1223,7 @@ class Scan:
     n: int = 0
     stats: dict = field(default_factory=dict)
     type_counts: dict = field(default_factory=dict)  # lower-case item type -> items seen
+    layers: LayerCheck = field(default_factory=LayerCheck)
 
 
 def short_names(names: list[str], limit: int = 5) -> str:
@@ -1174,6 +1251,28 @@ def log_result(n: int, r: Result, item) -> None:
         log.debug("[%d] clean    %s  %s", n, item.id, title)
 
 
+def check_then_write(process, layers: LayerCheck, apply: bool, allow: bool):
+    """Run process(False), compare the layer ids it would write, then process(True).
+
+    An item is refused whole. A map with half its layers moved is worse than one
+    that still points at the old service.
+    """
+    r = process(False)
+    if r is None or r.status != "matched":
+        return r
+    bad = "; ".join(layers.problems(r.hits))
+    if bad:
+        log.warning("LAYERS: %s: %s", r.item_id, bad)
+    if bad and apply and not allow:
+        r.status, r.error = "failed", "not written: %s. If that is intended, add " \
+                                      "--allow-layer-change" % bad
+        return r
+    if apply:
+        r = process(True)
+    r.error = r.error or bad
+    return r
+
+
 def scan_org(gis, args, old: str, new: str, opts: MatchOpts, apply: bool,
              scan_types: list[str], done: set, out_dir: Path) -> Scan:
     scan = Scan()
@@ -1194,7 +1293,9 @@ def scan_org(gis, args, old: str, new: str, opts: MatchOpts, apply: bool,
                 scan.unread_items.append(
                     (item.id, ["item url (--include-item-url is off)"]))
                 continue
-            r = process_item_url(item, old, new, opts, apply)
+            r = check_then_write(
+                lambda write: process_item_url(item, old, new, opts, write),
+                scan.layers, apply, args.allow_layer_change)
             if r:
                 scan.results.append(r)
                 scan.counts[r.status] = scan.counts.get(r.status, 0) + 1
@@ -1204,8 +1305,10 @@ def scan_org(gis, args, old: str, new: str, opts: MatchOpts, apply: bool,
                     record_updated(updated_ids, item.id)
             continue
 
-        r = process_item(item, old, new, opts, apply, backup_dir,
-                         scan_resources=not args.no_resources)
+        r = check_then_write(
+            lambda write: process_item(item, old, new, opts, write, backup_dir,
+                                       scan_resources=not args.no_resources),
+            scan.layers, apply, args.allow_layer_change)
         scan.results.append(r)
         scan.counts[r.status] = scan.counts.get(r.status, 0) + 1
         if r.unread:
@@ -1340,6 +1443,9 @@ def run(args, org: str, user: str, pwd: str, old: str, new: str, apply: bool,
         log.warning("INCOMPLETE: --no-resources read no resource of any item. "
                     "StoryMap and Experience Builder drafts may still hold the "
                     "old URL. Exit status %d.", EXIT_INCOMPLETE)
+    for root in sorted(scan.layers.unread):
+        log.warning("LAYERS: %s could not be read without a sign-in, so the layer "
+                    "ids under it were not compared. Compare them by hand.", root)
     if unread:
         log.warning("UNREAD: %d item(s) were not fully scanned. A clean result "
                     "does not cover them. Exit status %d.", unread, EXIT_INCOMPLETE)
@@ -1752,6 +1858,7 @@ class _Cli(object):
         self.workdir = workdir
         self.count = 0
         self.spill_dir = None
+        self.services = {}    # service root -> its JSON; any other root is unreachable
 
     def out_dir(self):
         self.count += 1
@@ -1772,6 +1879,13 @@ class _Cli(object):
                 raise EOFError("stdin is closed")
             return answers.pop(0)
 
+        def fake_fetch(root):
+            if root not in self.services:
+                raise OSError("no such host")
+            return self.services[root]
+
+        saved_fetch = globals()["fetch_service"]
+        globals()["fetch_service"] = fake_fetch
         builtins.input = fake_input
         getpass.getpass = lambda prompt="": password
         for k in saved_mods:
@@ -1793,6 +1907,7 @@ class _Cli(object):
             msg = "" if isinstance(e.code, int) else str(e.code)
         finally:
             builtins.input, getpass.getpass = saved_input, saved_getpass
+            globals()["fetch_service"] = saved_fetch
             if finder in sys.meta_path:
                 sys.meta_path.remove(finder)
             for k in saved_mods:
@@ -2661,6 +2776,69 @@ def _scenario_options(cli, h):
           "AGOL_URL and AGOL_USER beat ORG_URL and USERNAME in the CONFIGURATION block")
 
 
+def _scenario_layers(cli, h):
+    """A kept /N must be the same layer on the new service."""
+    check = h.check
+
+    def service(*names, **extra):
+        return dict(extra, layers=[{"id": i, "name": n} for i, n in enumerate(names)])
+
+    def reset():
+        cli.org.items["n1"] = _item("Moved", _webmap(_OLD + "/0", _OLD + "/1?f=json",
+                                                     _OLD + "/1"))
+        cli.org.items["n2"] = _item("Same", _webmap(_OLD + "/2"))
+        cli.org.items["n3"] = dict(_item("Svc", {}), url=_OLD + "/1", type="Feature Service")
+
+    cli.services = {_OLD: service("GIS.DBO.Road_Lines", "Parcels", "Parks"),
+                    _NEW: service("Road Lines", "Zoning", "Parks")}
+    reset()
+    dry = cli.run(cli.base(out_dir=cli.out_dir()))
+    check(dry.code == 0 and dry.out.count("layer 1 is") == 1
+          and "n1: layer 1 is 'Parcels' on the old service and 'Zoning' on the "
+          "new one" in dry.out and "layer 0" not in dry.out and "n2: layer" not in dry.out,
+          "a dry run names a layer id that means another layer on the new service" + PIN)
+    out_dir = cli.out_dir()
+    bad = cli.run(cli.base(["--apply", "--yes", "--include-item-url"], out_dir=out_dir))
+    urls = [layer["url"] for layer in cli.org.items["n1"]["data"]["operationalLayers"]]
+    check(bad.code == 2 and urls == [_OLD + "/0", _OLD + "/1?f=json", _OLD + "/1"]
+          and cli.org.items["n3"]["url"] == _OLD + "/1",
+          "--apply writes no part of an item whose layer id would change meaning" + PIN)
+    check(cli.org.items["n2"]["data"]["operationalLayers"][0]["url"] == _NEW + "/2",
+          "and still writes the items whose layers match")
+    check(any(row[0] == "n1" and "--allow-layer-change" in row[8]
+              for row in _read_csv(os.path.join(out_dir, "changes.csv"))),
+          "changes.csv says why the item was refused and which flag allows it")
+    reset()
+    forced = cli.run(cli.base(["--apply", "--yes", "--allow-layer-change"]))
+    check(forced.code == 0 and cli.org.items["n1"]["data"]["operationalLayers"][1]["url"]
+          == _NEW + "/1?f=json" and "LAYERS: n1" in forced.out,
+          "--allow-layer-change writes the item and still names the layer")
+    reset()
+    cli.services = {_NEW: {"layers": [], "tables": [{"id": 0, "name": "Road Lines"}]}}
+    gone = cli.run(cli.base(["--apply", "--yes"]))
+    check(gone.code == 2 and "layer 1 is not on the new service" in gone.out
+          and "%s could not be read without a sign-in" % _OLD in gone.out,
+          "a layer id the new service lacks is refused even when the old service is gone" + PIN)
+    reset()
+    cli.services = {_OLD: service("A", "B", "C"), _NEW: {"error": {"code": 499}}}
+    secured = cli.run(cli.base(["--apply", "--yes"]))
+    check(secured.code == 0 and "%s could not be read without a sign-in" % _NEW in secured.out,
+          "a secured new service is written with a warning that the ids were not compared")
+    seen = []
+
+    class _Reply(io.BytesIO):
+        pass
+
+    real_open = urllib.request.urlopen
+    urllib.request.urlopen = lambda url, timeout: seen.append(url) or _Reply(b'{"layers": []}')
+    try:
+        doc = fetch_service(_NEW)
+    finally:
+        urllib.request.urlopen = real_open
+    check(doc == {"layers": []} and seen == [_NEW + "?f=json"],
+          "the layer list is asked for by URL alone, so no organization token goes with it")
+
+
 def _scenario_cli(cli, h):
     """Prompts, confirmation, environment, sign-in and import failures."""
     check = h.check
@@ -2861,7 +3039,7 @@ def _selftest_io(h):
                                ("enumeration", _scenario_enumeration),
                                ("item_url", _scenario_item_url),
                                ("volume", _scenario_volume), ("options", _scenario_options),
-                               ("cli", _scenario_cli),
+                               ("layers", _scenario_layers), ("cli", _scenario_cli),
                                ("secrets", _scenario_secrets),
                                ("embedded", _scenario_embedded),
                                ("unsafe", _scenario_unsafe_name)):

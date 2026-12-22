@@ -106,6 +106,7 @@ Flags beat environment variables, which beat the block. `--dry-run` beats `APPLY
 | `--types` | comma-separated item types. The default is `Web Map`. A service type such as `Feature Service` needs `--include-item-url`. Without it the run exits 1, because it would examine no item of that type. |
 | `--include-item-url` | also rewrite the registered `url` of service items |
 | `--no-resources` | skip item resources. Not recommended: see the draft problem above. The run exits 3, because no resource was read. |
+| `--allow-layer-change` | write an item even when a layer id it uses is missing, or has another name, on the new service |
 | `--case-sensitive`, `--strict-scheme` | turn off the forgiving match |
 | `--query` | add a search clause such as `owner:"jsmith"` |
 | `--max-items` | stop after N items. A run that leaves items unexamined exits 3 and logs `INCOMPLETE ... (--max-items stopped the scan)`. A run that reaches the last item exits as usual. |
@@ -276,6 +277,23 @@ dictionary key. It also looks for the percent-encoded form, in either hex case. 
 boundary: the next character must not continue a host or path name, so `.../MapServer2` and
 `.../MapServer.evil.org` are not hits. The pass changes nothing. It makes the item an unread item, and the run exits 3.
 
+### Layer ids
+
+The part after the service root is kept, so `/3` stays `/3`. That is only right when layer 3 is the same
+layer on both services. A publish can number the layers in another order, and the map then draws the
+wrong data with no error.
+
+For each URL that ends in `MapServer/N` or `FeatureServer/N`, the tool reads the layer list of the old
+and the new service and compares the names. It ignores case, spaces, punctuation and a database prefix, so
+`GIS.DBO.Road_Lines` equals `Road Lines`. A dry run names each mismatch on the console and in the `error` column of `changes.csv`.
+With `--apply`, an item with a mismatch is not written at all, it is reported `failed`, and the run exits 2.
+`--allow-layer-change` writes it anyway.
+
+The tool asks for each layer list without a sign-in, so your organization token never goes to a host that
+the two URLs name. A service that is secured or switched off cannot be compared. The run says so with a
+`LAYERS` line, writes the items, and keeps its usual exit code. If only the old service is gone, a layer
+id that the new service lacks is still refused.
+
 ## What it relies on in Esri's products
 
 Each line below was checked against Esri's documentation or the `arcgis` 2.4.2 source.
@@ -319,6 +337,7 @@ the total, so the run exits 0 when everything it could see is clean. Every run p
 
 **Smaller limits.**
 
+- The layer check compares names only. Two layers with one name and different fields pass, and a layer you renamed on purpose needs `--allow-layer-change`. It was tested against made-up layer lists, not a live service.
 - With `--include-item-url`, a service item gets only its registered `url` checked. Its item data and resources are not read, so an old URL held there is not found, and the run can exit 0.
 - A `--resume` run does not read again the items in `updated_ids.txt`. An unread resource or an embedded URL that the first run reported for one of them is not reported again, and the resumed run can exit 0.
 - An item that is only unread (the old URL inside longer text, or a non-JSON resource) gets no row in `changes.csv`. The run exits 3 and the item appears on the console and in `run.log`, so read `run.log`, not only the report.
@@ -427,7 +446,7 @@ the total, so the run exits 0 when everything it could see is clean. Every run p
 
 ## Testing
 
-`--self-test` runs 392 assertions. It starts a stub organization behind a real HTTP server on
+`--self-test` runs 400 assertions. It starts a stub organization behind a real HTTP server on
 `127.0.0.1` and runs the real `main()` against it, in-process, with a fake `arcgis.gis.GIS`. The stub
 signs in with a username and password, hands out a token, and refuses a request that lacks it.
 It answers search, item data, item update, resource list, resource read and resource update.
@@ -499,7 +518,7 @@ PASS  a raw read asks for the response, so the library saves no file to the temp
 PASS  a 502 with an empty body is an error, not an item with no data  <-- pinned defect
 ...
 --------------------------------------------------------------------
-392 assertions, 0 failed
+400 assertions, 0 failed
 ```
 
 The self-test covers:
@@ -521,24 +540,27 @@ The self-test covers:
 - a dry run against a stub that saves every raw read made without `return_raw_response` to a temp folder, and a check that the folder stays empty
 - a stub that answers an item-data read with `503` and an HTML body, with `502` and no body, and with `404`: the first is retried, the others fail the item
 - the refusal of a service type without `--include-item-url`, of `--no-resources` as a clean run, and of a resource name that points out of `backups/`
+- a layer id that names another layer, or no layer, on the new service, with a public, a secured and a missing service
 - the swapped-URL run that undoes a relink and keeps the token
 
 Results on this version:
 
 | Host | Python | Assertions |
 |---|---|---|
-| Windows | 3.13.2 (`C:\Python313`) | 389 |
+| Windows | 3.13.2 | 400 |
+| Windows | 3.12 | 400 |
+| Windows | 3.10.20 | 400 |
+| Windows | 3.9.25 | 400 |
 | Windows | 3.13.7 (ArcGIS Pro conda clone) | 385 (not re-run for this version) |
-| Windows | 3.9.25 | 389 |
-| Windows | 3.12 | 389 |
-| Linux | 3.12.3 | 385 (not re-run for this version) |
+
+The workflow in `.github/workflows/ci.yml` runs the self-test on Windows and Ubuntu for every push.
 
 The counts are equal because the self-test does not use `arcpy` or `arcgis`. The permission-mode
 assertions pass trivially on Windows, where they test nothing. They run for real on Linux.
 
 Branch coverage was measured with `coverage run --branch agol_relink.py --self-test` on Windows, with
-coverage.py 7.16.1 on a Python 3.13 virtual environment: 100% of
-1830 statements and 388 branches. One line carries `# pragma: no branch`: the `if __name__ == "__main__"`
+coverage.py 7.16.1 on a Python 3.13 virtual environment: 99% of
+1993 statements and 428 branches. The three missed lines were missed before the layer check too. One line carries `# pragma: no branch`: the `if __name__ == "__main__"`
 guard, whose false side only happens on import. The self-test code is part of the measured file.
 
 ### What the self-test does not cover
